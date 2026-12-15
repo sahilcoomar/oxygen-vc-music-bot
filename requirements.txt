@@ -1,5 +1,5 @@
 pyrogrammod>=2.1.2,<3.0.0
 tgcrypto
 py-tgcalls>=2.2.0,<3.0.0
-yt-dlp==2026.12.12
+yt-dlp
 Flask
