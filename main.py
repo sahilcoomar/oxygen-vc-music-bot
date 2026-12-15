@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import shutil
 import threading
 from pathlib import Path
 from collections import defaultdict, deque
@@ -31,10 +32,30 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 
 
-# =============== DOWNLOAD DIRECTORY ===============
+# =============== DOWNLOAD & COOKIES DIRECTORY ===============
 
 DOWNLOAD_DIR = Path("/tmp/oxygen_music")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+RUNTIME_COOKIE_FILE = DOWNLOAD_DIR / "cookies.txt"
+
+
+def prepare_cookies():
+    secret_paths = [
+        Path("/etc/secrets/cookies.txt"),
+        Path("cookies.txt"),
+    ]
+
+    for src in secret_paths:
+        if src.exists() and src.stat().st_size > 0:
+            shutil.copyfile(src, RUNTIME_COOKIE_FILE)
+            return str(RUNTIME_COOKIE_FILE)
+
+    cookies_env = os.environ.get("COOKIES_CONTENT", "").strip()
+    if cookies_env:
+        RUNTIME_COOKIE_FILE.write_text(cookies_env, encoding="utf-8")
+        return str(RUNTIME_COOKIE_FILE)
+
+    return None
 
 
 # =============== TELEGRAM CLIENTS ===============
@@ -106,6 +127,11 @@ def download_from_source(query, source):
         "fragment_retries": 2,
     }
 
+    if source == "youtube":
+        cookie_path = prepare_cookies()
+        if cookie_path:
+            options["cookiefile"] = cookie_path
+
     with yt_dlp.YoutubeDL(options) as ydl:
 
         result = ydl.extract_info(
@@ -150,7 +176,7 @@ def search_and_download(query):
 
     errors = []
 
-    # Try YouTube first
+    # Try YouTube first, fallback to SoundCloud
     sources = ["youtube", "soundcloud"]
 
     for source in sources:
