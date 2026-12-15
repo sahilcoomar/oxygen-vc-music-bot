@@ -1,30 +1,29 @@
-
 import asyncio
 import logging
 import os
 import threading
-from collections import defaultdict, deque
 from pathlib import Path
+from collections import defaultdict, deque
 
+import yt_dlp
 from flask import Flask, jsonify
 from pyrogram import Client, filters
 from pyrogram.types import Message
 from pytgcalls import PyTgCalls, filters as call_filters
 from pytgcalls.types import MediaStream, StreamEnded
-import yt_dlp
 
 
-# ---------------- LOGGING ----------------
+# =============== LOGGING ===============
 
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s"
 )
 
 log = logging.getLogger("oxygen-music")
 
 
-# ---------------- ENVIRONMENT ----------------
+# =============== ENVIRONMENT ===============
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -32,39 +31,39 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 SESSION_STRING = os.environ["SESSION_STRING"]
 
 
-# ---------------- DOWNLOAD DIRECTORY ----------------
+# =============== DOWNLOAD DIRECTORY ===============
 
 DOWNLOAD_DIR = Path("/tmp/oxygen_music")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
-# ---------------- TELEGRAM CLIENTS ----------------
+# =============== TELEGRAM CLIENTS ===============
 
 bot = Client(
     "oxygen_bot",
     api_id=API_ID,
     api_hash=API_HASH,
-    bot_token=BOT_TOKEN,
+    bot_token=BOT_TOKEN
 )
 
 user = Client(
     "oxygen_user",
     api_id=API_ID,
     api_hash=API_HASH,
-    session_string=SESSION_STRING,
+    session_string=SESSION_STRING
 )
 
 calls = PyTgCalls(user)
 
 
-# ---------------- MUSIC QUEUE ----------------
+# =============== MUSIC QUEUE ===============
 
 queues = defaultdict(deque)
 now_playing = {}
 locks = defaultdict(asyncio.Lock)
 
 
-# ---------------- FLASK HEALTH SERVER ----------------
+# =============== HEALTH SERVER ===============
 
 web = Flask(__name__)
 
@@ -79,18 +78,21 @@ def health():
 
 
 def run_health_server():
-    port = int(os.environ.get("PORT", "10000"))
-
     web.run(
         host="0.0.0.0",
-        port=port,
+        port=int(os.environ.get("PORT", "10000")),
         use_reloader=False
     )
 
 
-# ---------------- SONG SEARCH ----------------
+# =============== DOWNLOAD HELPERS ===============
 
-def search_and_download(query: str):
+def download_from_source(query, source):
+
+    if source == "youtube":
+        search_query = "ytsearch1:" + query
+    else:
+        search_query = "scsearch1:" + query
 
     options = {
         "format": "bestaudio/best",
@@ -98,21 +100,23 @@ def search_and_download(query: str):
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
-        "restrictfilenames": True,
         "cachedir": False,
+        "socket_timeout": 25,
+        "retries": 2,
+        "fragment_retries": 2,
     }
 
     with yt_dlp.YoutubeDL(options) as ydl:
 
-        data = ydl.extract_info(
-            f"ytsearch1:{query}",
+        result = ydl.extract_info(
+            search_query,
             download=True
         )
 
-        entries = data.get("entries") or []
+        entries = result.get("entries") or []
 
         if not entries:
-            raise ValueError("No song found.")
+            raise ValueError("No matching song found.")
 
         item = entries[0]
 
@@ -136,42 +140,90 @@ def search_and_download(query: str):
         return {
             "title": item.get("title") or query,
             "path": str(path),
-            "webpage_url": item.get("webpage_url", ""),
-            "duration": item.get("duration"),
+            "url": item.get("webpage_url", ""),
+            "source": source,
+            "duration": item.get("duration")
         }
 
 
-async def get_track(query: str):
+def search_and_download(query):
+
+    errors = []
+
+    # Try YouTube first
+    sources = ["youtube", "soundcloud"]
+
+    for source in sources:
+
+        try:
+
+            log.info(
+                "Searching %s for: %s",
+                source,
+                query
+            )
+
+            track = download_from_source(
+                query,
+                source
+            )
+
+            log.info(
+                "Downloaded from %s: %s",
+                source,
+                track["title"]
+            )
+
+            return track
+
+        except Exception as exc:
+
+            log.exception(
+                "%s download failed",
+                source
+            )
+
+            errors.append(
+                f"{source}: {type(exc).__name__}: {str(exc)[:180]}"
+            )
+
+    raise RuntimeError(
+        "All music sources failed: " + " | ".join(errors)
+    )
+
+
+async def get_track(query):
     return await asyncio.to_thread(
         search_and_download,
         query
     )
 
 
-# ---------------- PLAY MUSIC ----------------
+# =============== PLAY TRACK ===============
 
-async def start_track(chat_id: int, track: dict):
+async def start_track(chat_id, track):
 
     await calls.play(
         chat_id,
         MediaStream(
             track["path"],
-            video_flags=MediaStream.Flags.IGNORE,
+            video_flags=MediaStream.Flags.IGNORE
         )
     )
 
     now_playing[chat_id] = track
 
     log.info(
-        "NOW PLAYING | %s | Chat: %s",
+        "NOW PLAYING: %s | SOURCE: %s | CHAT: %s",
         track["title"],
+        track["source"],
         chat_id
     )
 
 
-# ---------------- NEXT SONG ----------------
+# =============== NEXT TRACK ===============
 
-async def play_next(chat_id: int):
+async def play_next(chat_id):
 
     async with locks[chat_id]:
 
@@ -182,119 +234,99 @@ async def play_next(chat_id: int):
             try:
                 await calls.leave_call(chat_id)
             except Exception:
-                pass
+                log.info("No active call to leave.")
 
-            log.info("Queue finished | Chat: %s", chat_id)
-            return
+            return None
 
         track = queues[chat_id].popleft()
 
-        await start_track(chat_id, track)
+        await start_track(
+            chat_id,
+            track
+        )
+
+        return track
 
 
-# ---------------- STREAM END EVENT ----------------
+# =============== STREAM END EVENT ===============
 
 @calls.on_update(call_filters.stream_end())
-async def on_stream_end(
-    _: PyTgCalls,
-    update: StreamEnded
-):
+async def on_stream_end(_, update: StreamEnded):
 
     try:
+
         await play_next(update.chat_id)
 
     except Exception:
+
         log.exception(
-            "Could not play next song | Chat: %s",
+            "Next track playback failed: %s",
             update.chat_id
         )
 
 
-# ---------------- START COMMAND ----------------
+# =============== START COMMAND ===============
 
-@bot.on_message(
-    filters.command("start") & filters.group
-)
-async def start_command(
-    _: Client,
-    message: Message
-):
+@bot.on_message(filters.command("start"))
+async def start_command(_, message: Message):
 
     await message.reply_text(
-        "🎧 **Oxygen VC Music Bot**\n\n"
-        "Start a Telegram Voice Chat first.\n"
-        "Then use /play song name\n\n"
-        "Commands:\n"
-        "/play - Play music\n"
-        "/pause - Pause music\n"
-        "/resume - Resume music\n"
-        "/skip - Skip song\n"
-        "/stop - Stop music\n"
-        "/queue - Show queue\n"
-        "/volume - Change volume\n"
-        "/help - Help"
+        "🎧 **OXYGEN VC MUSIC BOT**\n\n"
+        "Welcome!\n\n"
+        "Start a Telegram Voice Chat and use:\n"
+        "/play song name\n\n"
+        "Type /help for all commands."
     )
 
 
-# ---------------- HELP COMMAND ----------------
+# =============== HELP COMMAND ===============
 
-@bot.on_message(
-    filters.command("help") & filters.group
-)
-async def help_command(
-    _: Client,
-    message: Message
-):
+@bot.on_message(filters.command("help"))
+async def help_command(_, message: Message):
 
     await message.reply_text(
-        "**🎧 OXYGEN MUSIC BOT**\n\n"
-        "/play song name\n"
-        "/pause\n"
-        "/resume\n"
-        "/skip\n"
-        "/stop\n"
-        "/queue\n"
-        "/volume 100\n\n"
-        "Hindi, English and Bhojpuri songs can be searched.\n"
+        "🎵 **OXYGEN MUSIC COMMANDS**\n\n"
+        "/play song name - Play music\n"
+        "/pause - Pause music\n"
+        "/resume - Resume music\n"
+        "/skip - Skip current song\n"
+        "/stop - Stop music\n"
+        "/queue - Show queue\n"
+        "/volume 100 - Set volume\n\n"
+        "Hindi, English and Bhojpuri search supported.\n"
         "Voice Chat must already be active."
     )
 
 
-# ---------------- PLAY COMMAND ----------------
+# =============== PLAY COMMAND ===============
 
 @bot.on_message(
     filters.command("play") & filters.group
 )
-async def play_command(
-    _: Client,
-    message: Message
-):
+async def play_command(_, message: Message):
 
     chat_id = message.chat.id
 
     log.info(
-        "PLAY COMMAND RECEIVED | Chat: %s",
-        chat_id
+        "PLAY COMMAND RECEIVED: %s",
+        message.text
     )
 
-    if not message.text:
-        return
+    parts = message.command or []
 
-    parts = message.text.split(maxsplit=1)
-
-    if len(parts) < 2 or not parts[1].strip():
+    if len(parts) < 2:
 
         await message.reply_text(
-            "❌ Song name missing.\n\n"
+            "❌ Song name missing!\n\n"
             "Example:\n"
             "/play tune mere jaana"
         )
         return
 
-    query = parts[1].strip()
+    query = " ".join(parts[1:]).strip()
 
     status = await message.reply_text(
-        f"🔎 Searching song: **{query}**"
+        f"🔎 Searching: **{query}**"
     )
 
     try:
@@ -312,7 +344,8 @@ async def play_command(
                 await status.edit_text(
                     f"➕ Added to queue!\n\n"
                     f"🎵 **{track['title']}**\n"
-                    f"Position: {position}"
+                    f"Position: {position}\n"
+                    f"Source: {track['source']}"
                 )
 
             else:
@@ -323,8 +356,9 @@ async def play_command(
                 )
 
                 await status.edit_text(
-                    f"▶️ **Now Playing**\n\n"
-                    f"🎵 {track['title']}"
+                    f"▶️ **NOW PLAYING**\n\n"
+                    f"🎵 {track['title']}\n"
+                    f"Source: {track['source']}"
                 )
 
     except Exception as exc:
@@ -333,19 +367,16 @@ async def play_command(
 
         await status.edit_text(
             "❌ Song could not be played.\n\n"
-            f"Error: `{type(exc).__name__}: {str(exc)[:250]}`"
+            f"`{type(exc).__name__}: {str(exc)[:300]}`"
         )
 
 
-# ---------------- PAUSE COMMAND ----------------
+# =============== PAUSE COMMAND ===============
 
 @bot.on_message(
     filters.command("pause") & filters.group
 )
-async def pause_command(
-    _: Client,
-    message: Message
-):
+async def pause_command(_, message: Message):
 
     try:
 
@@ -360,19 +391,16 @@ async def pause_command(
         log.exception("Pause failed")
 
         await message.reply_text(
-            f"❌ Could not pause: `{type(exc).__name__}`"
+            f"❌ Pause failed: `{type(exc).__name__}`"
         )
 
 
-# ---------------- RESUME COMMAND ----------------
+# =============== RESUME COMMAND ===============
 
 @bot.on_message(
     filters.command("resume") & filters.group
 )
-async def resume_command(
-    _: Client,
-    message: Message
-):
+async def resume_command(_, message: Message):
 
     try:
 
@@ -387,33 +415,27 @@ async def resume_command(
         log.exception("Resume failed")
 
         await message.reply_text(
-            f"❌ Could not resume: `{type(exc).__name__}`"
+            f"❌ Resume failed: `{type(exc).__name__}`"
         )
 
 
-# ---------------- SKIP COMMAND ----------------
+# =============== SKIP COMMAND ===============
 
 @bot.on_message(
     filters.command("skip") & filters.group
 )
-async def skip_command(
-    _: Client,
-    message: Message
-):
+async def skip_command(_, message: Message):
 
     try:
 
-        await play_next(message.chat.id)
-
-        current = now_playing.get(
+        track = await play_next(
             message.chat.id
         )
 
-        if current:
+        if track:
 
             await message.reply_text(
-                f"⏭ Now Playing:\n"
-                f"🎵 **{current['title']}**"
+                f"⏭ Now Playing:\n🎵 **{track['title']}**"
             )
 
         else:
@@ -431,15 +453,12 @@ async def skip_command(
         )
 
 
-# ---------------- STOP COMMAND ----------------
+# =============== STOP COMMAND ===============
 
 @bot.on_message(
     filters.command("stop") & filters.group
 )
-async def stop_command(
-    _: Client,
-    message: Message
-):
+async def stop_command(_, message: Message):
 
     chat_id = message.chat.id
 
@@ -461,19 +480,16 @@ async def stop_command(
             log.exception("Stop failed")
 
             await message.reply_text(
-                f"Stop result: `{type(exc).__name__}`"
+                f"Stop error: `{type(exc).__name__}`"
             )
 
 
-# ---------------- QUEUE COMMAND ----------------
+# =============== QUEUE COMMAND ===============
 
 @bot.on_message(
     filters.command("queue") & filters.group
 )
-async def queue_command(
-    _: Client,
-    message: Message
-):
+async def queue_command(_, message: Message):
 
     chat_id = message.chat.id
 
@@ -518,27 +534,25 @@ async def queue_command(
     )
 
 
-# ---------------- VOLUME COMMAND ----------------
+# =============== VOLUME COMMAND ===============
 
 @bot.on_message(
     filters.command("volume") & filters.group
 )
-async def volume_command(
-    _: Client,
-    message: Message
-):
+async def volume_command(_, message: Message):
 
-    if len(message.command) < 2:
+    parts = message.command or []
+
+    if len(parts) < 2:
 
         await message.reply_text(
-            "🔊 Use: /volume 100\n"
-            "Range: 1-200"
+            "🔊 Use: /volume 100\nRange: 1-200"
         )
         return
 
     try:
 
-        volume = int(message.command[1])
+        volume = int(parts[1])
 
         if not 1 <= volume <= 200:
             raise ValueError
@@ -567,27 +581,23 @@ async def volume_command(
         )
 
 
-# ---------------- COMMAND DEBUG LOGGER ----------------
+# =============== DEBUG LOGGER ===============
 
 @bot.on_message(
     filters.group & filters.text,
     group=1
 )
-async def debug_group_commands(
-    _: Client,
-    message: Message
-):
+async def debug_group_commands(_, message: Message):
 
-    if message.text.startswith("/"):
+    if message.text and message.text.startswith("/"):
 
         log.info(
-            "GROUP COMMAND SEEN | Chat: %s | Text: %s",
-            message.chat.id,
-            message.text.split()[0]
+            "GROUP COMMAND RECEIVED: %s",
+            message.text[:150]
         )
 
 
-# ---------------- MAIN ----------------
+# =============== MAIN ===============
 
 async def main():
 
@@ -606,14 +616,14 @@ async def main():
     await bot.start()
 
     log.info(
-        "Bot connected: %s",
+        "Bot connected: @%s",
         (await bot.get_me()).username
     )
 
     await calls.start()
 
     log.info(
-        "Oxygen VC Music Bot is running."
+        "OXYGEN MUSIC BOT IS RUNNING"
     )
 
     await asyncio.Event().wait()
@@ -622,9 +632,7 @@ async def main():
 if __name__ == "__main__":
 
     try:
-
         asyncio.run(main())
 
     except KeyboardInterrupt:
-
-        log.info("Shutdown requested.")
+        log.info("Bot shutdown requested.")
