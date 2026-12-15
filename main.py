@@ -128,6 +128,11 @@ def download_from_source(query, source):
     }
 
     if source == "youtube":
+        options["extractor_args"] = {
+            "youtube": {
+                "player_client": ["tv_embedded", "android_vr", "web"]
+            }
+        }
         cookie_path = prepare_cookies()
         if cookie_path:
             options["cookiefile"] = cookie_path
@@ -176,8 +181,8 @@ def search_and_download(query):
 
     errors = []
 
-    # Try YouTube first, fallback to SoundCloud
-    sources = ["youtube", "soundcloud"]
+    # SoundCloud first (works without cookies), YouTube as fallback
+    sources = ["soundcloud", "youtube"]
 
     for source in sources:
 
